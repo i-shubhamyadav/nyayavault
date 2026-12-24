@@ -1,0 +1,6 @@
+{
+  "name": "NyayaVault",
+  "description": "Cryptographically verifiable Legal & Investigation Document Management System aligned with BNSS 2023, BSA 2023, IT Act 2000, and DPDP Act 2023.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
