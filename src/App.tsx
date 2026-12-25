@@ -17,6 +17,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { apiRequest, setAuthTokens, type SessionUser } from './lib/api.ts';
+import { googleSignOut } from './lib/googleAuth.ts';
 import { I18N, type Lang } from './lib/i18n.ts';
 import { cn } from './lib/utils.ts';
 import { AdminPage } from './pages/AdminPage.tsx';
@@ -139,6 +140,7 @@ export default function App() {
     } catch {
       // Clear local memory state even if session was already revoked server-side
     } finally {
+      await googleSignOut();
       setAuthTokens(null, null);
       setUser(null);
       setSwitching(false);
@@ -323,7 +325,7 @@ export default function App() {
           {pathname === '/dashboard' ? (
             <DashboardPage user={user} lang={lang} t={t} navigate={navigate} refreshKey={refreshKey} />
           ) : pathname === '/cases' ? (
-            <CasesPage lang={lang} t={t} navigate={navigate} refreshKey={refreshKey} />
+            <CasesPage user={user} lang={lang} t={t} navigate={navigate} refreshKey={refreshKey} />
           ) : caseMatch ? (
             <CaseDetailPage
               caseId={decodeURIComponent(caseMatch[1])}

@@ -92,7 +92,9 @@ export function CaseDetailPage({ caseId, user, lang, t, navigate, refreshKey }: 
   }
 
   const c = data.case;
-  const canIngest = user.role !== 'ADMIN' && user.role !== 'AUDITOR';
+  const isUnassignedOperator =
+    user.role !== 'ADMIN' && user.role !== 'AUDITOR' && !c.actorAssignmentActive;
+  const canIngest = user.role !== 'ADMIN' && user.role !== 'AUDITOR' && c.actorAssignmentActive;
   const nowIso = new Date().toISOString();
 
   return (
@@ -137,13 +139,35 @@ export function CaseDetailPage({ caseId, user, lang, t, navigate, refreshKey }: 
         <button
           disabled={!canIngest}
           onClick={() => setIngestOpen(true)}
-          title={!canIngest ? `${user.role} cannot ingest evidence` : undefined}
-          className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap shrink-0"
+          title={
+            isUnassignedOperator
+              ? `You are not assigned to ${c.case_number} (cross-case upload blocked)`
+              : !canIngest
+                ? `${user.role} cannot ingest evidence`
+                : undefined
+          }
+          className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>{t.ingestEvidence}</span>
         </button>
       </div>
+
+      {isUnassignedOperator && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
+          <div>
+            <span className="font-semibold">Not Assigned to {c.case_number}:</span>{' '}
+            Cross-case evidence uploads are blocked by 4-gate ABAC policy. Create your own case (auto-assigned to you) or ask a Supervisor to assign you.
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/cases')}
+            className="rounded-md bg-amber-900 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 whitespace-nowrap shrink-0"
+          >
+            Go to Cases → New Case
+          </button>
+        </div>
+      )}
 
       {/* Exhibits Table */}
       <section className="space-y-3">

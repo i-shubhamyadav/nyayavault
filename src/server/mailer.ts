@@ -1,7 +1,9 @@
 /**
- * Real SMTP email delivery helper for NyayaVault 2FA OTP & verification emails.
- * Reads credentials strictly from server-side environment variables.
- * Never logs or exposes SMTP secrets.
+ * Real SMTP email delivery & safe connection verification for NyayaVault.
+ * Reads credentials strictly from server-side environment variables:
+ *   SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASSWORD (alias SMTP_PASS),
+ *   SMTP_FROM_EMAIL (alias SMTP_FROM), SMTP_FROM_NAME (default "NyayaVault").
+ * Never hardcodes credentials, never logs secrets, and prevents header injection.
  */
 import nodemailer from 'nodemailer';
 
@@ -10,8 +12,26 @@ export interface SmtpConfig {
   port: number;
   secure: boolean;
   user: string;
-  pass: string;
-  from: string;
+  password: string;
+  fromEmail: string;
+  fromName: string;
+  fromHeader: string;
+}
+
+export interface SmtpValidationResult {
+  configured: boolean;
+  missingFields: string[];
+  invalidFields: string[];
+  config: SmtpConfig | null;
+}
+
+export interface SmtpVerifyResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  latencyMs: number;
+  missingFields?: string[];
+  invalidFields?: string[];
 }
 
 export interface OutgoingEmail {
@@ -24,6 +44,9 @@ export interface OutgoingEmail {
 type TestMailSender = (mail: OutgoingEmail) => Promise<void> | void;
 let testMailSender: TestMailSender | null = null;
 
+const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+const HOST_RE = /^[A-Za-z0-9.-]+$/;
+
 /**
  * Strictly for automated unit tests (never callable in production).
  */
@@ -34,28 +57,87 @@ export function __setTestMailSenderForTesting(sender: TestMailSender | null): vo
   testMailSender = sender;
 }
 
-export function getSmtpConfig(): SmtpConfig | null {
+function sanitizeHeaderValue(value: string, fallback = ''): string {
+  const cleaned = value.replace(/[\r\n"<>\\]/g, '').trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+}
+
+/**
+ * Strictly validates SMTP environment variables without ever returning secret values.
+ */
+export function validateSmtpEnv(): SmtpValidationResult {
   const host = process.env.SMTP_HOST?.trim() ?? '';
+  const portRaw = process.env.SMTP_PORT?.trim() || '587';
   const user = process.env.SMTP_USER?.trim() ?? '';
-  const pass = process.env.SMTP_PASS ?? '';
-  const from = process.env.SMTP_FROM?.trim() || user;
-  if (!host || !user || !pass || !from) {
-    return null;
+  const password = process.env.SMTP_PASSWORD ?? process.env.SMTP_PASS ?? '';
+  const fromEmail = (process.env.SMTP_FROM_EMAIL ?? process.env.SMTP_FROM ?? '').trim();
+  const fromName = sanitizeHeaderValue(process.env.SMTP_FROM_NAME ?? '', 'NyayaVault');
+
+  const missingFields: string[] = [];
+  const invalidFields: string[] = [];
+
+  if (!host) {
+    missingFields.push('SMTP_HOST');
+  } else if (!HOST_RE.test(host) || host.includes('..')) {
+    invalidFields.push('SMTP_HOST');
   }
-  const port = Number(process.env.SMTP_PORT || '587');
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
+
+  const port = Number(portRaw);
+  if (!/^\d+$/.test(portRaw) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    invalidFields.push('SMTP_PORT');
+  }
+
+  if (!user) {
+    missingFields.push('SMTP_USER');
+  } else if (/[\r\n]/.test(user)) {
+    invalidFields.push('SMTP_USER');
+  }
+
+  if (!password) {
+    missingFields.push('SMTP_PASSWORD');
+  }
+
+  if (!fromEmail) {
+    missingFields.push('SMTP_FROM_EMAIL');
+  } else if (!EMAIL_RE.test(fromEmail)) {
+    invalidFields.push('SMTP_FROM_EMAIL');
+  }
+
+  if (missingFields.length > 0 || invalidFields.length > 0) {
+    return {
+      configured: false,
+      missingFields,
+      invalidFields,
+      config: null,
+    };
+  }
+
+  const secureEnv = process.env.SMTP_SECURE?.trim().toLowerCase();
+  const secure = secureEnv === 'true' ? true : secureEnv === 'false' ? false : port === 465;
+
   return {
-    host,
-    port: Number.isFinite(port) && port > 0 ? port : 587,
-    secure,
-    user,
-    pass,
-    from,
+    configured: true,
+    missingFields: [],
+    invalidFields: [],
+    config: {
+      host,
+      port,
+      secure,
+      user,
+      password,
+      fromEmail,
+      fromName,
+      fromHeader: `"${fromName}" <${fromEmail}>`,
+    },
   };
 }
 
+export function getSmtpConfig(): SmtpConfig | null {
+  return validateSmtpEnv().config;
+}
+
 export function isSmtpConfigured(): boolean {
-  return Boolean(testMailSender && process.env.NODE_ENV !== 'production') || getSmtpConfig() !== null;
+  return Boolean(testMailSender && process.env.NODE_ENV !== 'production') || validateSmtpEnv().configured;
 }
 
 export function maskEmail(email: string): string {
@@ -65,6 +147,120 @@ export function maskEmail(email: string): string {
   const domain = email.slice(at);
   const visible = local.slice(0, Math.min(2, local.length));
   return `${visible}${'*'.repeat(Math.max(2, local.length - visible.length))}${domain}`;
+}
+
+export function classifySmtpError(err: unknown): { code: string; message: string } {
+  const e = (err && typeof err === 'object' ? err : {}) as {
+    code?: string;
+    responseCode?: number;
+    message?: string;
+  };
+  const code = String(e.code ?? '').toUpperCase();
+  const responseCode = Number(e.responseCode ?? 0);
+  const msg = String(e.message ?? '').toLowerCase();
+
+  if (code === 'EAUTH' || responseCode === 535 || responseCode === 534 || msg.includes('auth') || msg.includes('invalid login')) {
+    return {
+      code: 'SMTP_AUTH_FAILED',
+      message: 'SMTP authentication failed. Verify SMTP_USER and SMTP_PASSWORD (use a Gmail App Password for Gmail).',
+    };
+  }
+  if (
+    code === 'ECONNREFUSED' ||
+    msg.includes('econnrefused') ||
+    msg.includes('connection refused')
+  ) {
+    return {
+      code: 'SMTP_CONNECTION_REFUSED',
+      message: 'Could not connect to the SMTP server (connection refused). Check SMTP_HOST and SMTP_PORT.',
+    };
+  }
+  if (
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    msg.includes('enotfound') ||
+    msg.includes('eai_again')
+  ) {
+    return {
+      code: 'SMTP_DNS_LOOKUP_FAILED',
+      message: 'SMTP host could not be resolved. Verify SMTP_HOST.',
+    };
+  }
+  if (code.includes('TLS') || code.includes('CERT') || msg.includes('certificate') || msg.includes('ssl') || msg.includes('tls')) {
+    return {
+      code: 'SMTP_TLS_ERROR',
+      message: 'TLS/SSL handshake failed with SMTP server. Check SMTP_PORT and SMTP_SECURE settings.',
+    };
+  }
+  if (code === 'ETIMEDOUT' || code === 'ESOCKET' || msg.includes('timeout')) {
+    return {
+      code: 'SMTP_CONNECTION_TIMEOUT',
+      message: 'SMTP server connection timed out. Verify network access, SMTP_PORT, and SMTP_SECURE.',
+    };
+  }
+  return {
+    code: 'SMTP_DELIVERY_FAILED',
+    message: 'Could not send email via configured SMTP server. Verify SMTP settings and try again.',
+  };
+}
+
+function createTransporter(cfg: SmtpConfig) {
+  return nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    auth: {
+      user: cfg.user,
+      pass: cfg.password,
+    },
+    tls: {
+      rejectUnauthorized: process.env.SMTP_ALLOW_SELF_SIGNED !== 'true',
+      minVersion: 'TLSv1.2',
+    },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
+  });
+}
+
+/**
+ * Safe SMTP connection test using nodemailer verify().
+ * Never exposes credentials or sensitive server banners.
+ */
+export async function verifySmtpConnection(): Promise<SmtpVerifyResult> {
+  const start = Date.now();
+  const validation = validateSmtpEnv();
+  if (!validation.configured || !validation.config) {
+    return {
+      ok: false,
+      code: 'SMTP_NOT_CONFIGURED',
+      message: 'SMTP configuration is incomplete or invalid.',
+      latencyMs: Date.now() - start,
+      missingFields: validation.missingFields,
+      invalidFields: validation.invalidFields,
+    };
+  }
+
+  const transporter = createTransporter(validation.config);
+  try {
+    await transporter.verify();
+    return {
+      ok: true,
+      code: 'SMTP_CONNECTED',
+      message: 'SMTP connection and authentication succeeded.',
+      latencyMs: Date.now() - start,
+    };
+  } catch (err) {
+    const classified = classifySmtpError(err);
+    return {
+      ok: false,
+      code: classified.code,
+      message: classified.message,
+      latencyMs: Date.now() - start,
+    };
+  } finally {
+    transporter.close();
+  }
 }
 
 function escapeHtml(value: string): string {
@@ -85,29 +281,24 @@ async function deliverEmail(mail: OutgoingEmail): Promise<void> {
     await testMailSender(mail);
     return;
   }
-  const cfg = getSmtpConfig();
-  if (!cfg) {
-    throw new Error('SMTP is not configured');
+  const validation = validateSmtpEnv();
+  if (!validation.configured || !validation.config) {
+    const err = new Error('SMTP is not configured') as Error & { code?: string };
+    err.code = 'SMTP_NOT_CONFIGURED';
+    throw err;
   }
-  const transporter = nodemailer.createTransport({
-    host: cfg.host,
-    port: cfg.port,
-    secure: cfg.secure,
-    auth: {
-      user: cfg.user,
-      pass: cfg.pass,
-    },
-    connectionTimeout: 10_000,
-    greetingTimeout: 10_000,
-    socketTimeout: 15_000,
-  });
-  await transporter.sendMail({
-    from: cfg.from,
-    to: mail.to,
-    subject: mail.subject,
-    text: mail.text,
-    html: mail.html,
-  });
+  const transporter = createTransporter(validation.config);
+  try {
+    await transporter.sendMail({
+      from: validation.config.fromHeader,
+      to: mail.to,
+      subject: sanitizeHeaderValue(mail.subject, 'NyayaVault Notification'),
+      text: mail.text,
+      html: mail.html,
+    });
+  } finally {
+    transporter.close();
+  }
 }
 
 export async function sendLoginOtpEmail(params: {

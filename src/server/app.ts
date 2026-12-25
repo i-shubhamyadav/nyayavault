@@ -39,6 +39,11 @@ import {
   verifyPassword,
 } from './guards.ts';
 import {
+  getGoogleProjectId,
+  isGoogleAuthConfigured,
+  verifyFirebaseIdToken,
+} from './googleAuth.ts';
+import {
   decryptDocumentVersion,
   decryptLoginSnapshot,
   encryptAuxTextWithVersionDek,
@@ -50,11 +55,14 @@ import {
   type StoredVersionCipherRow,
 } from './kms.ts';
 import {
+  classifySmtpError,
   isSmtpConfigured,
   maskEmail,
   sendLoginOtpEmail,
   sendPasswordResetEmail,
   sendRegistrationOtpEmail,
+  validateSmtpEnv,
+  verifySmtpConnection,
 } from './mailer.ts';
 import { applyForensicWatermark, MAX_UPLOAD_BYTES, validateAndSanitizeIntake } from './sanitizer.ts';
 import { DEFAULT_TENANT_ID } from './seed.ts';
@@ -150,18 +158,39 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
   app.set('trust proxy', 1);
 
   // Strict security headers on every response (no wildcard CORS, strict CSP, no-store on /api)
+  const googleProjectId = getGoogleProjectId();
+  const firebaseOrigin = googleProjectId ? `https://${googleProjectId}.firebaseapp.com` : '';
   app.use((req, res, next) => {
+    const scriptSrc = [
+      "'self'",
+      "'unsafe-inline'",
+      'https://apis.google.com',
+      'https://accounts.google.com',
+    ].join(' ');
+    const connectSrc = [
+      "'self'",
+      'https://identitytoolkit.googleapis.com',
+      'https://securetoken.googleapis.com',
+      'https://www.googleapis.com',
+      'https://accounts.google.com',
+      'https://apis.google.com',
+      firebaseOrigin,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const frameSrc = ["'self'", 'https://accounts.google.com', firebaseOrigin].filter(Boolean).join(' ');
     res.setHeader(
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline'",
+        `script-src ${scriptSrc}`,
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: blob:",
+        "img-src 'self' data: blob: https://lh3.googleusercontent.com",
         "object-src 'none'",
         "base-uri 'self'",
-        "connect-src 'self'",
+        `connect-src ${connectSrc}`,
+        `frame-src ${frameSrc}`,
         "form-action 'self'",
       ].join('; '),
     );
@@ -376,10 +405,189 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
   }
 
   // ---- Auth Routes ----
-  // Safe public status check so UI can warn honestly when SMTP env vars are not set (zero secrets exposed)
+  // Safe public status check so UI can warn honestly when SMTP env vars are not set (field names only, zero secrets)
   app.get('/api/auth/email-status', (_req, res) => {
-    res.json({ smtpConfigured: isSmtpConfigured() });
+    const validation = validateSmtpEnv();
+    const configured = isSmtpConfigured();
+    res.json({
+      smtpConfigured: configured,
+      googleAuthEnabled: isGoogleAuthConfigured(),
+      missingFields: configured ? [] : validation.missingFields,
+      invalidFields: configured ? [] : validation.invalidFields,
+    });
   });
+
+  // Google Sign-In (verified server-side RS256 ID token + MANDATORY live camera snapshot)
+  app.post(
+    '/api/auth/google',
+    asyncHandler(async (req, res) => {
+      verifyOrigin(req);
+      const parsed = z
+        .object({
+          idToken: z.string().min(10).max(8192),
+          department: z.string().min(2).max(120).optional(),
+          snapshotBase64: z.string().optional(),
+          snapshotMimeType: z.enum(['image/jpeg', 'image/png']).optional(),
+        })
+        .parse(req.body);
+
+      // Camera photo remains strictly mandatory for Google sign-in as well
+      const cleanSnap = sanitizeMandatorySnapshot(parsed.snapshotBase64, parsed.snapshotMimeType);
+
+      // Cryptographically verify Google/Firebase ID token on the server (never trust client email)
+      const identity = await verifyFirebaseIdToken(parsed.idToken);
+      const now = nowUtcIso();
+      const dept = (parsed.department?.trim() || 'Investigation Unit').slice(0, 120);
+
+      type GoogleUserRow = {
+        user_id: string;
+        tenant_id: string;
+        role: Role;
+        clearance_level: number;
+        name_en: string;
+        name_hi: string;
+        email: string;
+        badge_number: string;
+        status: string;
+      };
+
+      const outcome = withImmediateTransaction(db, () => {
+        let user = db
+          .prepare('SELECT user_id, tenant_id, role, clearance_level, name_en, name_hi, email, badge_number, status FROM USERS WHERE email = ?')
+          .get(identity.email) as unknown as GoogleUserRow | undefined;
+
+        let isNewUser = false;
+        if (user) {
+          if (user.status !== 'ACTIVE') {
+            return { error: createSecurityError('USER_NOT_ACTIVE', 'Account is not active.', 403) };
+          }
+        } else {
+          isNewUser = true;
+          const userId = `usr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+          const badge = `OFF-G${crypto.randomBytes(2).toString('hex').toUpperCase()}-${new Date().getFullYear()}`;
+          // Random unguessable password hash so password login cannot be guessed for Google-created accounts
+          const randomPasswordHash = hashPassword(crypto.randomBytes(32).toString('base64url'));
+          db.prepare(
+            `INSERT INTO USERS (user_id, tenant_id, email, name_en, name_hi, role, badge_number, department_en, department_hi, clearance_level, password_hash, status, created_at_utc)
+             VALUES (?, ?, ?, ?, ?, 'IO', ?, ?, ?, 2, ?, 'ACTIVE', ?)`,
+          ).run(userId, DEFAULT_TENANT_ID, identity.email, identity.name, identity.name, badge, dept, dept, randomPasswordHash, now);
+
+          user = {
+            user_id: userId,
+            tenant_id: DEFAULT_TENANT_ID,
+            role: 'IO',
+            clearance_level: 2,
+            name_en: identity.name,
+            name_hi: identity.name,
+            email: identity.email,
+            badge_number: badge,
+            status: 'ACTIVE',
+          };
+        }
+
+        const sess = createSession(db, user.user_id, user.tenant_id);
+        const snap = insertEncryptedLoginSnapshot({
+          tenantId: user.tenant_id,
+          userId: user.user_id,
+          sessionToken: sess.rawSessionToken,
+          plaintext: cleanSnap.sanitizedBytes,
+          mimeType: cleanSnap.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
+          sizeBytes: cleanSnap.sanitizedSizeBytes,
+          sha256: cleanSnap.sanitizedSha256,
+        });
+
+        return { ok: true as const, user, isNewUser, sess, snap };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        throw outcome.error;
+      }
+
+      setSessionCookie(res, outcome.sess.rawSessionToken);
+
+      if (outcome.isNewUser) {
+        appendAuditEvent(db, {
+          tenantId: outcome.user.tenant_id,
+          actorId: outcome.user.user_id,
+          actorRole: outcome.user.role,
+          action: 'GOOGLE_USER_REGISTERED',
+          targetType: 'USER',
+          targetId: outcome.user.user_id,
+          outcome: 'ALLOW',
+          reasonCode: 'GOOGLE_VERIFIED_SIGNUP',
+          payload: {
+            email: outcome.user.email,
+            provider: identity.provider,
+            snapshotId: outcome.snap.snapshotId,
+            hasCameraCapture: true,
+          },
+        });
+      }
+
+      appendAuditEvent(db, {
+        tenantId: outcome.user.tenant_id,
+        actorId: outcome.user.user_id,
+        actorRole: outcome.user.role,
+        action: 'SESSION_LOGIN',
+        targetType: 'USER',
+        targetId: outcome.user.user_id,
+        outcome: 'ALLOW',
+        reasonCode: 'GOOGLE_VERIFIED_AND_CAMERA_OK',
+        payload: {
+          email: outcome.user.email,
+          provider: identity.provider,
+          snapshotId: outcome.snap.snapshotId,
+          snapshotSha256: outcome.snap.sha256,
+          isNewUser: outcome.isNewUser,
+          hasCameraCapture: true,
+        },
+      });
+
+      res.status(outcome.isNewUser ? 201 : 200).json({
+        user: {
+          userId: outcome.user.user_id,
+          tenantId: outcome.user.tenant_id,
+          role: outcome.user.role,
+          clearanceLevel: outcome.user.clearance_level,
+          nameEn: outcome.user.name_en,
+          nameHi: outcome.user.name_hi,
+          email: outcome.user.email,
+          badgeNumber: outcome.user.badge_number,
+        },
+        csrfToken: outcome.sess.rawCsrfToken,
+        sessionToken: outcome.sess.rawSessionToken,
+        snapshotId: outcome.snap.snapshotId,
+        isNewUser: outcome.isNewUser,
+        authMethod: 'GOOGLE',
+      });
+    }),
+  );
+
+  // Safe ADMIN-only SMTP connection test (never exposes credentials)
+  app.post(
+    '/api/admin/smtp/verify',
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler(async (req, res) => {
+      const actor = req.vaultActor!;
+      if (actor.role !== 'ADMIN') {
+        throw createSecurityError('ADMIN_ROLE_REQUIRED', 'Only ADMIN may run the SMTP connection check.', 403);
+      }
+      const result = await verifySmtpConnection();
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: 'SMTP_CONNECTION_CHECK',
+        targetType: 'SYSTEM',
+        targetId: 'SMTP',
+        outcome: result.ok ? 'ALLOW' : 'DENY',
+        reasonCode: result.code,
+        payload: { latencyMs: result.latencyMs, missingFields: result.missingFields ?? [], invalidFields: result.invalidFields ?? [] },
+      });
+      res.status(result.ok ? 200 : 503).json(result);
+    }),
+  );
 
   // Step 1: Verify email + password + MANDATORY camera photo, then send real 6-digit OTP via SMTP (fail closed)
   app.post(
@@ -477,7 +685,7 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
         });
         throw createSecurityError(
           'SMTP_NOT_CONFIGURED',
-          'Real email OTP server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Login is blocked until SMTP is configured.',
+          'Real email OTP server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Login is blocked until SMTP is configured.',
           503,
         );
       }
@@ -491,6 +699,7 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
           challengeId,
         });
       } catch (err) {
+        const classified = classifySmtpError(err);
         appendAuditEvent(db, {
           tenantId: user.tenant_id,
           actorId: user.user_id,
@@ -499,14 +708,10 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
           targetType: 'USER',
           targetId: user.user_id,
           outcome: 'DENY',
-          reasonCode: 'SMTP_DELIVERY_FAILED',
-          payload: { email: user.email, challengeId, error: err instanceof Error ? err.message : 'SMTP error' },
+          reasonCode: classified.code,
+          payload: { email: user.email, challengeId },
         });
-        throw createSecurityError(
-          'SMTP_DELIVERY_FAILED',
-          'Could not send OTP email via configured SMTP server. Check SMTP credentials and try again.',
-          502,
-        );
+        throw createSecurityError(classified.code, classified.message, 502);
       }
 
       db.prepare(
@@ -812,13 +1017,18 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
         );
       }
 
-      await sendLoginOtpEmail({
-        to: ch.email,
-        code: otpCode,
-        officerName: user?.name_en ?? 'Officer',
-        expiresMinutes: 5,
-        challengeId: ch.challenge_id,
-      });
+      try {
+        await sendLoginOtpEmail({
+          to: ch.email,
+          code: otpCode,
+          officerName: user?.name_en ?? 'Officer',
+          expiresMinutes: 5,
+          challengeId: ch.challenge_id,
+        });
+      } catch (err) {
+        const classified = classifySmtpError(err);
+        throw createSecurityError(classified.code, classified.message, 502);
+      }
 
       db.prepare(
         'UPDATE LOGIN_OTP_CHALLENGES SET otp_hash = ?, otp_salt = ?, attempts = 0, last_sent_at_utc = ?, expires_at_utc = ? WHERE challenge_id = ?',
@@ -873,10 +1083,12 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
       const cleanSnap = sanitizeMandatorySnapshot(parsed.snapshotBase64, parsed.snapshotMimeType);
 
       if (!isSmtpConfigured()) {
+        const validation = validateSmtpEnv();
         throw createSecurityError(
           'SMTP_NOT_CONFIGURED',
-          'Real email OTP server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Account creation is blocked until SMTP is configured.',
+          'Real email OTP server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Account creation is blocked until SMTP is configured.',
           503,
+          { missingFields: validation.missingFields, invalidFields: validation.invalidFields },
         );
       }
 
@@ -905,6 +1117,7 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
           challengeId,
         });
       } catch (err) {
+        const classified = classifySmtpError(err);
         appendAuditEvent(db, {
           tenantId: DEFAULT_TENANT_ID,
           actorId: 'unknown',
@@ -913,14 +1126,10 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
           targetType: 'USER',
           targetId: normalizedEmail,
           outcome: 'DENY',
-          reasonCode: 'SMTP_DELIVERY_FAILED',
-          payload: { email: normalizedEmail, error: err instanceof Error ? err.message : 'SMTP error' },
+          reasonCode: classified.code,
+          payload: { email: normalizedEmail },
         });
-        throw createSecurityError(
-          'SMTP_DELIVERY_FAILED',
-          'Could not send verification OTP to this email address. Check the email and SMTP configuration.',
-          502,
-        );
+        throw createSecurityError(classified.code, classified.message, 502);
       }
 
       db.prepare(
@@ -1207,13 +1416,18 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
       const now = nowUtcIso();
       const expiresAtUtc = new Date(Date.now() + 5 * 60_000).toISOString();
 
-      await sendRegistrationOtpEmail({
-        to: ch.email,
-        code: otpCode,
-        officerName: ch.name,
-        expiresMinutes: 5,
-        challengeId: ch.challenge_id,
-      });
+      try {
+        await sendRegistrationOtpEmail({
+          to: ch.email,
+          code: otpCode,
+          officerName: ch.name,
+          expiresMinutes: 5,
+          challengeId: ch.challenge_id,
+        });
+      } catch (err) {
+        const classified = classifySmtpError(err);
+        throw createSecurityError(classified.code, classified.message, 502);
+      }
 
       db.prepare(
         'UPDATE PENDING_REGISTRATIONS SET otp_hash = ?, otp_salt = ?, attempts = 0, last_sent_at_utc = ?, expires_at_utc = ? WHERE challenge_id = ?',
@@ -1241,7 +1455,7 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
       if (!isSmtpConfigured()) {
         throw createSecurityError(
           'SMTP_NOT_CONFIGURED',
-          'Real email server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Password reset email cannot be sent.',
+          'Real email server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Password reset email cannot be sent.',
           503,
         );
       }
@@ -1258,12 +1472,17 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
         const now = nowUtcIso();
         const expires = new Date(Date.now() + 15 * 60_000).toISOString();
 
-        await sendPasswordResetEmail({
-          to: normalizedEmail,
-          token: rawToken,
-          officerName: user.name_en,
-          expiresMinutes: 15,
-        });
+        try {
+          await sendPasswordResetEmail({
+            to: normalizedEmail,
+            token: rawToken,
+            officerName: user.name_en,
+            expiresMinutes: 15,
+          });
+        } catch (err) {
+          const classified = classifySmtpError(err);
+          throw createSecurityError(classified.code, classified.message, 502);
+        }
 
         db.prepare(
           `INSERT INTO PASSWORD_RESET_TOKENS (token_hash, tenant_id, user_id, created_at_utc, expires_at_utc, used_at_utc)
@@ -1879,6 +2098,223 @@ export function createNyayaVaultApp(db: VaultDb): express.Express {
           statutes: JSON.parse(String(c.statutes_json ?? '[]')),
           actorAssignmentActive: Boolean(c.actor_assignment_expires && String(c.actor_assignment_expires) > nowUtcIso()),
         })),
+      });
+    }),
+  );
+
+  // Create a new case & auto-assign the creating officer so newly registered users can ingest evidence
+  // without weakening 4-gate ABAC cross-case isolation on existing cases.
+  app.post(
+    '/api/cases',
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler((req, res) => {
+      const actor = req.vaultActor!;
+      if (actor.role === 'ADMIN' || actor.role === 'AUDITOR') {
+        throw createSecurityError(
+          actor.role === 'ADMIN' ? 'ADMIN_CASE_CREATE_FORBIDDEN' : 'AUDITOR_READ_ONLY',
+          `Role ${actor.role} cannot create investigation cases.`,
+          403,
+        );
+      }
+
+      const parsed = z
+        .object({
+          caseNumber: z.string().trim().min(3).max(40).optional(),
+          titleEn: z.string().trim().min(3).max(160),
+          titleHi: z.string().trim().min(1).max(160).optional(),
+          summaryEn: z.string().trim().max(500).optional(),
+          courtStation: z.string().trim().min(2).max(160).default('Cyber Crime Cell'),
+          statutes: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
+          classification: z.enum(['STANDARD', 'CONFIDENTIAL', 'RESTRICTED', 'SECRET']).default('CONFIDENTIAL'),
+        })
+        .parse(req.body);
+
+      const classLevelMap: Record<Classification, number> = {
+        STANDARD: 1,
+        CONFIDENTIAL: 2,
+        RESTRICTED: 3,
+        SECRET: 4,
+      };
+      if (classLevelMap[parsed.classification] > actor.clearanceLevel) {
+        throw createSecurityError(
+          'CLEARANCE_EXCEEDED',
+          `Case classification ${parsed.classification} exceeds your clearance level (L${actor.clearanceLevel}).`,
+          403,
+        );
+      }
+
+      const safeCaseNumber =
+        parsed.caseNumber?.toUpperCase().replace(/[^A-Z0-9/-]/g, '-') ||
+        `FIR-${new Date().getFullYear()}-NV-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+      enforceReplayGuard(req, 'POST:/api/cases', {
+        caseNumber: safeCaseNumber,
+        titleEn: parsed.titleEn,
+      });
+
+      const dup = db
+        .prepare('SELECT case_id FROM CASES WHERE case_number = ?')
+        .get(safeCaseNumber);
+      if (dup) {
+        throw createSecurityError('CASE_NUMBER_EXISTS', `Case number ${safeCaseNumber} already exists.`, 409);
+      }
+
+      const rule = db
+        .prepare('SELECT rule_id FROM RETENTION_RULES WHERE tenant_id = ? ORDER BY min_retention_days DESC LIMIT 1')
+        .get(actor.tenantId) as { rule_id: string } | undefined;
+      if (!rule) {
+        throw createSecurityError('RETENTION_RULE_MISSING', 'No retention rule configured for tenant.', 500);
+      }
+
+      const caseId = `case-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      const assignmentId = `asg-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const now = nowUtcIso();
+      const expiresAt = new Date(Date.now() + 365 * 86400_000).toISOString();
+      const titleHi = parsed.titleHi?.trim() || parsed.titleEn;
+      const summary = parsed.summaryEn?.trim() || 'Investigation case file created by assigned officer.';
+      const statutes = parsed.statutes && parsed.statutes.length > 0 ? parsed.statutes : ['BNSS 2023 s.105', 'BSA 2023 s.63(4)'];
+      const assignmentRole =
+        actor.role === 'IO' || actor.role === 'PROSECUTOR' || actor.role === 'FORENSIC' || actor.role === 'SUPERVISOR'
+          ? actor.role
+          : 'IO';
+
+      withImmediateTransaction(db, () => {
+        db.prepare(
+          `INSERT INTO CASES (
+            case_id, tenant_id, case_number, title_en, title_hi, summary_en, summary_hi,
+            court_station, statutes_json, classification, legal_hold, retention_rule_id, status, lead_io_id, created_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'OPEN', ?, ?)`,
+        ).run(
+          caseId,
+          actor.tenantId,
+          safeCaseNumber,
+          parsed.titleEn,
+          titleHi,
+          summary,
+          summary,
+          parsed.courtStation,
+          JSON.stringify(statutes),
+          parsed.classification,
+          rule.rule_id,
+          actor.userId,
+          now,
+        );
+
+        db.prepare(
+          `INSERT INTO CASE_ASSIGNMENTS (
+            assignment_id, tenant_id, user_id, case_id, assignment_role, granted_by, granted_at_utc, expires_at_utc, revoked_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ).run(assignmentId, actor.tenantId, actor.userId, caseId, assignmentRole, actor.userId, now, expiresAt);
+      });
+
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        caseId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: 'CASE_CREATED',
+        targetType: 'CASE',
+        targetId: caseId,
+        outcome: 'ALLOW',
+        reasonCode: 'CASE_OPENED_AND_LEAD_ASSIGNED',
+        payload: {
+          caseNumber: safeCaseNumber,
+          classification: parsed.classification,
+          assignmentId,
+          expiresAtUtc: expiresAt,
+        },
+      });
+
+      res.status(201).json({
+        case: {
+          case_id: caseId,
+          case_number: safeCaseNumber,
+          title_en: parsed.titleEn,
+          title_hi: titleHi,
+          summary_en: summary,
+          summary_hi: summary,
+          court_station: parsed.courtStation,
+          statutes,
+          classification: parsed.classification,
+          legal_hold: 1,
+          status: 'OPEN',
+          actorAssignmentActive: true,
+          actorAssignmentExpires: expiresAt,
+        },
+      });
+    }),
+  );
+
+  // Explicit SUPERVISOR/ADMIN assignment of an active officer to a case
+  app.post(
+    '/api/cases/:id/assign',
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler((req, res) => {
+      const actor = req.vaultActor!;
+      if (actor.role !== 'SUPERVISOR' && actor.role !== 'ADMIN') {
+        throw createSecurityError(
+          'ASSIGNMENT_PRIVILEGE_REQUIRED',
+          'Only SUPERVISOR or ADMIN can assign officers to a case.',
+          403,
+        );
+      }
+
+      const caseId = String(req.params.id);
+      const parsed = z
+        .object({
+          userId: z.string().min(1),
+          daysValid: z.number().int().min(1).max(365).default(180),
+        })
+        .parse(req.body);
+
+      const caseRow = db
+        .prepare('SELECT case_id, case_number FROM CASES WHERE case_id = ? AND tenant_id = ?')
+        .get(caseId, actor.tenantId) as { case_id: string; case_number: string } | undefined;
+      if (!caseRow) {
+        throw createSecurityError('CASE_NOT_FOUND', `Case ${caseId} not found.`, 404);
+      }
+
+      const targetUser = db
+        .prepare("SELECT user_id, role, name_en FROM USERS WHERE user_id = ? AND tenant_id = ? AND status = 'ACTIVE'")
+        .get(parsed.userId, actor.tenantId) as { user_id: string; role: Role; name_en: string } | undefined;
+      if (!targetUser) {
+        throw createSecurityError('USER_NOT_FOUND', 'Target active user not found.', 404);
+      }
+      if (targetUser.role === 'ADMIN') {
+        throw createSecurityError('ADMIN_CASE_ASSIGN_FORBIDDEN', 'ADMIN cannot be assigned operational case access.', 403);
+      }
+
+      const assignmentId = `asg-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const now = nowUtcIso();
+      const expiresAt = new Date(Date.now() + parsed.daysValid * 86400_000).toISOString();
+
+      db.prepare(
+        `INSERT INTO CASE_ASSIGNMENTS (
+          assignment_id, tenant_id, user_id, case_id, assignment_role, granted_by, granted_at_utc, expires_at_utc, revoked_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ).run(assignmentId, actor.tenantId, targetUser.user_id, caseId, targetUser.role, actor.userId, now, expiresAt);
+
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        caseId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: 'CASE_ASSIGNMENT_GRANTED',
+        targetType: 'CASE_ASSIGNMENT',
+        targetId: assignmentId,
+        outcome: 'ALLOW',
+        reasonCode: 'SUPERVISOR_OR_ADMIN_ASSIGNED',
+        payload: { assignedUserId: targetUser.user_id, assignedRole: targetUser.role, expiresAtUtc: expiresAt },
+      });
+
+      res.status(201).json({
+        assignmentId,
+        caseId,
+        userId: targetUser.user_id,
+        role: targetUser.role,
+        expiresAtUtc: expiresAt,
       });
     }),
   );

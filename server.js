@@ -1,12 +1,12 @@
 // server.ts
 import "dotenv/config";
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import express2 from "express";
 import { createServer as createViteServer } from "vite";
 
 // src/server/app.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 import express from "express";
 import { z } from "zod";
 
@@ -3149,30 +3149,257 @@ function recordBreakGlassReview(db, params) {
   });
 }
 
+// src/server/googleAuth.ts
+import crypto6 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+var GOOGLE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+var testTokenVerifier = null;
+var certCache = null;
+var cachedProjectId;
+function getGoogleProjectId() {
+  if (process.env.FIREBASE_PROJECT_ID?.trim()) {
+    return process.env.FIREBASE_PROJECT_ID.trim();
+  }
+  if (cachedProjectId !== void 0) return cachedProjectId;
+  try {
+    const cfgPath = path2.resolve(process.cwd(), "firebase-applet-config.json");
+    if (!fs2.existsSync(cfgPath)) {
+      cachedProjectId = null;
+      return null;
+    }
+    const raw = JSON.parse(fs2.readFileSync(cfgPath, "utf8"));
+    cachedProjectId = typeof raw.projectId === "string" && raw.projectId.trim() && typeof raw.apiKey === "string" && raw.apiKey.trim() ? raw.projectId.trim() : null;
+    return cachedProjectId;
+  } catch {
+    cachedProjectId = null;
+    return null;
+  }
+}
+function isGoogleAuthConfigured() {
+  return Boolean(testTokenVerifier && process.env.NODE_ENV !== "production" || getGoogleProjectId());
+}
+function decodeBase64Url(segment) {
+  const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  return Buffer.from(padded, "base64");
+}
+async function fetchGooglePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && certCache && certCache.expiresAtMs > now) {
+    return certCache.certs;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1e4);
+  try {
+    const res = await fetch(GOOGLE_CERTS_URL, { signal: controller.signal });
+    if (!res.ok) {
+      throw createSecurityError(
+        "GOOGLE_CERTS_UNAVAILABLE",
+        "Could not fetch Google signing certificates to verify identity.",
+        503
+      );
+    }
+    const certs = await res.json();
+    const cc = res.headers.get("cache-control") ?? "";
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Math.min(3600 * 6, Math.max(60, Number(maxAgeMatch[1]))) : 3600;
+    certCache = {
+      certs,
+      expiresAtMs: now + maxAgeSec * 1e3
+    };
+    return certs;
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.name === "SecurityError") {
+      throw err;
+    }
+    throw createSecurityError(
+      "GOOGLE_CERTS_UNAVAILABLE",
+      "Could not reach Google identity verification service. Please try again.",
+      503
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function verifyFirebaseIdToken(idToken) {
+  const trimmed = idToken.trim();
+  if (!trimmed) {
+    throw createSecurityError("GOOGLE_TOKEN_MISSING", "Missing Google identity token.", 401);
+  }
+  if (testTokenVerifier && process.env.NODE_ENV !== "production") {
+    const verified = await testTokenVerifier(trimmed);
+    if (!verified.email || !EMAIL_RE.test(verified.email)) {
+      throw createSecurityError("GOOGLE_EMAIL_INVALID", "Google account did not return a valid email address.", 401);
+    }
+    if (!verified.emailVerified) {
+      throw createSecurityError(
+        "GOOGLE_EMAIL_NOT_VERIFIED",
+        "Your Google email address is not verified. Verify it with Google before signing in.",
+        403
+      );
+    }
+    return {
+      ...verified,
+      email: verified.email.toLowerCase().trim()
+    };
+  }
+  const projectId = getGoogleProjectId();
+  if (!projectId) {
+    throw createSecurityError(
+      "GOOGLE_AUTH_NOT_CONFIGURED",
+      "Google Sign-In is not configured on this server.",
+      503
+    );
+  }
+  const parts = trimmed.split(".");
+  if (parts.length !== 3) {
+    throw createSecurityError("GOOGLE_TOKEN_MALFORMED", "Google identity token is malformed.", 401);
+  }
+  let header;
+  let payload;
+  let signature;
+  try {
+    header = JSON.parse(decodeBase64Url(parts[0]).toString("utf8"));
+    payload = JSON.parse(decodeBase64Url(parts[1]).toString("utf8"));
+    signature = decodeBase64Url(parts[2]);
+  } catch {
+    throw createSecurityError("GOOGLE_TOKEN_MALFORMED", "Google identity token could not be decoded.", 401);
+  }
+  if (header.alg !== "RS256" || !header.kid || typeof header.kid !== "string") {
+    throw createSecurityError("GOOGLE_TOKEN_INVALID_ALG", "Unsupported Google identity token algorithm.", 401);
+  }
+  let certs = await fetchGooglePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await fetchGooglePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw createSecurityError("GOOGLE_TOKEN_UNKNOWN_KID", "Google identity token signing key is unknown.", 401);
+  }
+  const signingInput = `${parts[0]}.${parts[1]}`;
+  const verifier = crypto6.createVerify("RSA-SHA256");
+  verifier.update(signingInput);
+  verifier.end();
+  const sigValid = verifier.verify(certPem, signature);
+  if (!sigValid) {
+    throw createSecurityError("GOOGLE_TOKEN_INVALID_SIG", "Google identity token signature verification failed.", 401);
+  }
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const expectedIssuer = `https://securetoken.google.com/${projectId}`;
+  const iss = String(payload.iss ?? "");
+  const aud = String(payload.aud ?? "");
+  const sub = String(payload.sub ?? "").trim();
+  const exp = Number(payload.exp ?? 0);
+  const iat = Number(payload.iat ?? 0);
+  const authTime = Number(payload.auth_time ?? 0);
+  if (aud !== projectId || iss !== expectedIssuer || !sub || sub.length > 128) {
+    throw createSecurityError("GOOGLE_TOKEN_INVALID_CLAIMS", "Google identity token claims do not match this app.", 401);
+  }
+  if (!Number.isFinite(exp) || exp <= nowSec) {
+    throw createSecurityError("GOOGLE_TOKEN_EXPIRED", "Google sign-in token expired. Please try again.", 401);
+  }
+  if (!Number.isFinite(iat) || iat > nowSec + 60 || !Number.isFinite(authTime) || authTime > nowSec + 60) {
+    throw createSecurityError("GOOGLE_TOKEN_INVALID_TIME", "Google identity token timestamps are invalid.", 401);
+  }
+  const email = String(payload.email ?? "").toLowerCase().trim();
+  const emailVerified = payload.email_verified === true;
+  if (!email || !EMAIL_RE.test(email)) {
+    throw createSecurityError("GOOGLE_EMAIL_MISSING", "Google account did not supply a valid email address.", 401);
+  }
+  if (!emailVerified) {
+    throw createSecurityError(
+      "GOOGLE_EMAIL_NOT_VERIFIED",
+      "Your Google email address is not verified. Verify it with Google before signing in.",
+      403
+    );
+  }
+  const firebaseClaims = payload.firebase && typeof payload.firebase === "object" ? payload.firebase : {};
+  const provider = String(firebaseClaims.sign_in_provider ?? "google.com");
+  const rawName = String(payload.name ?? "").trim();
+  const fallbackName = email.split("@")[0].replace(/[._-]+/g, " ").trim();
+  const name = (rawName || fallbackName || "Verified Officer").slice(0, 120);
+  const picture = typeof payload.picture === "string" ? payload.picture : void 0;
+  return {
+    uid: sub,
+    email,
+    emailVerified: true,
+    name,
+    picture,
+    provider
+  };
+}
+
 // src/server/mailer.ts
 import nodemailer from "nodemailer";
 var testMailSender = null;
-function getSmtpConfig() {
+var EMAIL_RE2 = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+var HOST_RE = /^[A-Za-z0-9.-]+$/;
+function sanitizeHeaderValue(value, fallback = "") {
+  const cleaned = value.replace(/[\r\n"<>\\]/g, "").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+}
+function validateSmtpEnv() {
   const host = process.env.SMTP_HOST?.trim() ?? "";
+  const portRaw = process.env.SMTP_PORT?.trim() || "587";
   const user = process.env.SMTP_USER?.trim() ?? "";
-  const pass = process.env.SMTP_PASS ?? "";
-  const from = process.env.SMTP_FROM?.trim() || user;
-  if (!host || !user || !pass || !from) {
-    return null;
+  const password = process.env.SMTP_PASSWORD ?? process.env.SMTP_PASS ?? "";
+  const fromEmail = (process.env.SMTP_FROM_EMAIL ?? process.env.SMTP_FROM ?? "").trim();
+  const fromName = sanitizeHeaderValue(process.env.SMTP_FROM_NAME ?? "", "NyayaVault");
+  const missingFields = [];
+  const invalidFields = [];
+  if (!host) {
+    missingFields.push("SMTP_HOST");
+  } else if (!HOST_RE.test(host) || host.includes("..")) {
+    invalidFields.push("SMTP_HOST");
   }
-  const port = Number(process.env.SMTP_PORT || "587");
-  const secure = process.env.SMTP_SECURE === "true" || port === 465;
+  const port = Number(portRaw);
+  if (!/^\d+$/.test(portRaw) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    invalidFields.push("SMTP_PORT");
+  }
+  if (!user) {
+    missingFields.push("SMTP_USER");
+  } else if (/[\r\n]/.test(user)) {
+    invalidFields.push("SMTP_USER");
+  }
+  if (!password) {
+    missingFields.push("SMTP_PASSWORD");
+  }
+  if (!fromEmail) {
+    missingFields.push("SMTP_FROM_EMAIL");
+  } else if (!EMAIL_RE2.test(fromEmail)) {
+    invalidFields.push("SMTP_FROM_EMAIL");
+  }
+  if (missingFields.length > 0 || invalidFields.length > 0) {
+    return {
+      configured: false,
+      missingFields,
+      invalidFields,
+      config: null
+    };
+  }
+  const secureEnv = process.env.SMTP_SECURE?.trim().toLowerCase();
+  const secure = secureEnv === "true" ? true : secureEnv === "false" ? false : port === 465;
   return {
-    host,
-    port: Number.isFinite(port) && port > 0 ? port : 587,
-    secure,
-    user,
-    pass,
-    from
+    configured: true,
+    missingFields: [],
+    invalidFields: [],
+    config: {
+      host,
+      port,
+      secure,
+      user,
+      password,
+      fromEmail,
+      fromName,
+      fromHeader: `"${fromName}" <${fromEmail}>`
+    }
   };
 }
 function isSmtpConfigured() {
-  return Boolean(testMailSender && process.env.NODE_ENV !== "production") || getSmtpConfig() !== null;
+  return Boolean(testMailSender && process.env.NODE_ENV !== "production") || validateSmtpEnv().configured;
 }
 function maskEmail(email) {
   const at = email.indexOf("@");
@@ -3181,6 +3408,98 @@ function maskEmail(email) {
   const domain = email.slice(at);
   const visible = local.slice(0, Math.min(2, local.length));
   return `${visible}${"*".repeat(Math.max(2, local.length - visible.length))}${domain}`;
+}
+function classifySmtpError(err) {
+  const e = err && typeof err === "object" ? err : {};
+  const code = String(e.code ?? "").toUpperCase();
+  const responseCode = Number(e.responseCode ?? 0);
+  const msg = String(e.message ?? "").toLowerCase();
+  if (code === "EAUTH" || responseCode === 535 || responseCode === 534 || msg.includes("auth") || msg.includes("invalid login")) {
+    return {
+      code: "SMTP_AUTH_FAILED",
+      message: "SMTP authentication failed. Verify SMTP_USER and SMTP_PASSWORD (use a Gmail App Password for Gmail)."
+    };
+  }
+  if (code === "ECONNREFUSED" || msg.includes("econnrefused") || msg.includes("connection refused")) {
+    return {
+      code: "SMTP_CONNECTION_REFUSED",
+      message: "Could not connect to the SMTP server (connection refused). Check SMTP_HOST and SMTP_PORT."
+    };
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || msg.includes("enotfound") || msg.includes("eai_again")) {
+    return {
+      code: "SMTP_DNS_LOOKUP_FAILED",
+      message: "SMTP host could not be resolved. Verify SMTP_HOST."
+    };
+  }
+  if (code.includes("TLS") || code.includes("CERT") || msg.includes("certificate") || msg.includes("ssl") || msg.includes("tls")) {
+    return {
+      code: "SMTP_TLS_ERROR",
+      message: "TLS/SSL handshake failed with SMTP server. Check SMTP_PORT and SMTP_SECURE settings."
+    };
+  }
+  if (code === "ETIMEDOUT" || code === "ESOCKET" || msg.includes("timeout")) {
+    return {
+      code: "SMTP_CONNECTION_TIMEOUT",
+      message: "SMTP server connection timed out. Verify network access, SMTP_PORT, and SMTP_SECURE."
+    };
+  }
+  return {
+    code: "SMTP_DELIVERY_FAILED",
+    message: "Could not send email via configured SMTP server. Verify SMTP settings and try again."
+  };
+}
+function createTransporter(cfg) {
+  return nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    auth: {
+      user: cfg.user,
+      pass: cfg.password
+    },
+    tls: {
+      rejectUnauthorized: process.env.SMTP_ALLOW_SELF_SIGNED !== "true",
+      minVersion: "TLSv1.2"
+    },
+    connectionTimeout: 1e4,
+    greetingTimeout: 1e4,
+    socketTimeout: 15e3
+  });
+}
+async function verifySmtpConnection() {
+  const start = Date.now();
+  const validation = validateSmtpEnv();
+  if (!validation.configured || !validation.config) {
+    return {
+      ok: false,
+      code: "SMTP_NOT_CONFIGURED",
+      message: "SMTP configuration is incomplete or invalid.",
+      latencyMs: Date.now() - start,
+      missingFields: validation.missingFields,
+      invalidFields: validation.invalidFields
+    };
+  }
+  const transporter = createTransporter(validation.config);
+  try {
+    await transporter.verify();
+    return {
+      ok: true,
+      code: "SMTP_CONNECTED",
+      message: "SMTP connection and authentication succeeded.",
+      latencyMs: Date.now() - start
+    };
+  } catch (err) {
+    const classified = classifySmtpError(err);
+    return {
+      ok: false,
+      code: classified.code,
+      message: classified.message,
+      latencyMs: Date.now() - start
+    };
+  } finally {
+    transporter.close();
+  }
 }
 function escapeHtml(value) {
   return value.replace(/[&<>"']/g, (ch) => {
@@ -3199,29 +3518,24 @@ async function deliverEmail(mail) {
     await testMailSender(mail);
     return;
   }
-  const cfg = getSmtpConfig();
-  if (!cfg) {
-    throw new Error("SMTP is not configured");
+  const validation = validateSmtpEnv();
+  if (!validation.configured || !validation.config) {
+    const err = new Error("SMTP is not configured");
+    err.code = "SMTP_NOT_CONFIGURED";
+    throw err;
   }
-  const transporter = nodemailer.createTransport({
-    host: cfg.host,
-    port: cfg.port,
-    secure: cfg.secure,
-    auth: {
-      user: cfg.user,
-      pass: cfg.pass
-    },
-    connectionTimeout: 1e4,
-    greetingTimeout: 1e4,
-    socketTimeout: 15e3
-  });
-  await transporter.sendMail({
-    from: cfg.from,
-    to: mail.to,
-    subject: mail.subject,
-    text: mail.text,
-    html: mail.html
-  });
+  const transporter = createTransporter(validation.config);
+  try {
+    await transporter.sendMail({
+      from: validation.config.fromHeader,
+      to: mail.to,
+      subject: sanitizeHeaderValue(mail.subject, "NyayaVault Notification"),
+      text: mail.text,
+      html: mail.html
+    });
+  } finally {
+    transporter.close();
+  }
 }
 async function sendLoginOtpEmail(params) {
   const safeName = escapeHtml(params.officerName);
@@ -3320,7 +3634,7 @@ async function sendPasswordResetEmail(params) {
 }
 
 // src/server/seed.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 var DEFAULT_TENANT_ID = "tenant-ind-01";
 function getSeedAccountPassword() {
   return process.env.NYAYAVAULT_SEED_PASSWORD ?? "NyayaVault#2026!";
@@ -4071,7 +4385,7 @@ function seedDatabaseIfEmpty(db) {
     createAuditCheckpointInTx(db, DEFAULT_TENANT_ID, ts(auditOffset + 3));
   });
   void nowUtcIso;
-  void crypto6;
+  void crypto7;
   return { seeded: true };
 }
 
@@ -4141,18 +4455,37 @@ function createNyayaVaultApp(db) {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
+  const googleProjectId = getGoogleProjectId();
+  const firebaseOrigin = googleProjectId ? `https://${googleProjectId}.firebaseapp.com` : "";
   app.use((req, res, next) => {
+    const scriptSrc = [
+      "'self'",
+      "'unsafe-inline'",
+      "https://apis.google.com",
+      "https://accounts.google.com"
+    ].join(" ");
+    const connectSrc = [
+      "'self'",
+      "https://identitytoolkit.googleapis.com",
+      "https://securetoken.googleapis.com",
+      "https://www.googleapis.com",
+      "https://accounts.google.com",
+      "https://apis.google.com",
+      firebaseOrigin
+    ].filter(Boolean).join(" ");
+    const frameSrc = ["'self'", "https://accounts.google.com", firebaseOrigin].filter(Boolean).join(" ");
     res.setHeader(
       "Content-Security-Policy",
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline'",
+        `script-src ${scriptSrc}`,
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: blob:",
+        "img-src 'self' data: blob: https://lh3.googleusercontent.com",
         "object-src 'none'",
         "base-uri 'self'",
-        "connect-src 'self'",
+        `connect-src ${connectSrc}`,
+        `frame-src ${frameSrc}`,
         "form-action 'self'"
       ].join("; ")
     );
@@ -4307,7 +4640,7 @@ function createNyayaVaultApp(db) {
       sessionIdHash,
       plaintext: params.plaintext
     });
-    const snapshotId = `snp_${crypto7.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const snapshotId = `snp_${crypto8.randomUUID().replace(/-/g, "").slice(0, 14)}`;
     db.prepare(
       `INSERT INTO LOGIN_SNAPSHOTS (
         snapshot_id, tenant_id, user_id, session_id_hash, mime_type, size_bytes, sha256,
@@ -4338,8 +4671,152 @@ function createNyayaVaultApp(db) {
     return sha256Hex(`${challengeId}:${otpSalt}:${otp}`);
   }
   app.get("/api/auth/email-status", (_req, res) => {
-    res.json({ smtpConfigured: isSmtpConfigured() });
+    const validation = validateSmtpEnv();
+    const configured = isSmtpConfigured();
+    res.json({
+      smtpConfigured: configured,
+      googleAuthEnabled: isGoogleAuthConfigured(),
+      missingFields: configured ? [] : validation.missingFields,
+      invalidFields: configured ? [] : validation.invalidFields
+    });
   });
+  app.post(
+    "/api/auth/google",
+    asyncHandler(async (req, res) => {
+      verifyOrigin(req);
+      const parsed = z.object({
+        idToken: z.string().min(10).max(8192),
+        department: z.string().min(2).max(120).optional(),
+        snapshotBase64: z.string().optional(),
+        snapshotMimeType: z.enum(["image/jpeg", "image/png"]).optional()
+      }).parse(req.body);
+      const cleanSnap = sanitizeMandatorySnapshot(parsed.snapshotBase64, parsed.snapshotMimeType);
+      const identity = await verifyFirebaseIdToken(parsed.idToken);
+      const now = nowUtcIso();
+      const dept = (parsed.department?.trim() || "Investigation Unit").slice(0, 120);
+      const outcome = withImmediateTransaction(db, () => {
+        let user = db.prepare("SELECT user_id, tenant_id, role, clearance_level, name_en, name_hi, email, badge_number, status FROM USERS WHERE email = ?").get(identity.email);
+        let isNewUser = false;
+        if (user) {
+          if (user.status !== "ACTIVE") {
+            return { error: createSecurityError("USER_NOT_ACTIVE", "Account is not active.", 403) };
+          }
+        } else {
+          isNewUser = true;
+          const userId = `usr_${crypto8.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          const badge = `OFF-G${crypto8.randomBytes(2).toString("hex").toUpperCase()}-${(/* @__PURE__ */ new Date()).getFullYear()}`;
+          const randomPasswordHash = hashPassword(crypto8.randomBytes(32).toString("base64url"));
+          db.prepare(
+            `INSERT INTO USERS (user_id, tenant_id, email, name_en, name_hi, role, badge_number, department_en, department_hi, clearance_level, password_hash, status, created_at_utc)
+             VALUES (?, ?, ?, ?, ?, 'IO', ?, ?, ?, 2, ?, 'ACTIVE', ?)`
+          ).run(userId, DEFAULT_TENANT_ID, identity.email, identity.name, identity.name, badge, dept, dept, randomPasswordHash, now);
+          user = {
+            user_id: userId,
+            tenant_id: DEFAULT_TENANT_ID,
+            role: "IO",
+            clearance_level: 2,
+            name_en: identity.name,
+            name_hi: identity.name,
+            email: identity.email,
+            badge_number: badge,
+            status: "ACTIVE"
+          };
+        }
+        const sess = createSession(db, user.user_id, user.tenant_id);
+        const snap = insertEncryptedLoginSnapshot({
+          tenantId: user.tenant_id,
+          userId: user.user_id,
+          sessionToken: sess.rawSessionToken,
+          plaintext: cleanSnap.sanitizedBytes,
+          mimeType: cleanSnap.mimeType === "image/png" ? "image/png" : "image/jpeg",
+          sizeBytes: cleanSnap.sanitizedSizeBytes,
+          sha256: cleanSnap.sanitizedSha256
+        });
+        return { ok: true, user, isNewUser, sess, snap };
+      });
+      if ("error" in outcome && outcome.error) {
+        throw outcome.error;
+      }
+      setSessionCookie(res, outcome.sess.rawSessionToken);
+      if (outcome.isNewUser) {
+        appendAuditEvent(db, {
+          tenantId: outcome.user.tenant_id,
+          actorId: outcome.user.user_id,
+          actorRole: outcome.user.role,
+          action: "GOOGLE_USER_REGISTERED",
+          targetType: "USER",
+          targetId: outcome.user.user_id,
+          outcome: "ALLOW",
+          reasonCode: "GOOGLE_VERIFIED_SIGNUP",
+          payload: {
+            email: outcome.user.email,
+            provider: identity.provider,
+            snapshotId: outcome.snap.snapshotId,
+            hasCameraCapture: true
+          }
+        });
+      }
+      appendAuditEvent(db, {
+        tenantId: outcome.user.tenant_id,
+        actorId: outcome.user.user_id,
+        actorRole: outcome.user.role,
+        action: "SESSION_LOGIN",
+        targetType: "USER",
+        targetId: outcome.user.user_id,
+        outcome: "ALLOW",
+        reasonCode: "GOOGLE_VERIFIED_AND_CAMERA_OK",
+        payload: {
+          email: outcome.user.email,
+          provider: identity.provider,
+          snapshotId: outcome.snap.snapshotId,
+          snapshotSha256: outcome.snap.sha256,
+          isNewUser: outcome.isNewUser,
+          hasCameraCapture: true
+        }
+      });
+      res.status(outcome.isNewUser ? 201 : 200).json({
+        user: {
+          userId: outcome.user.user_id,
+          tenantId: outcome.user.tenant_id,
+          role: outcome.user.role,
+          clearanceLevel: outcome.user.clearance_level,
+          nameEn: outcome.user.name_en,
+          nameHi: outcome.user.name_hi,
+          email: outcome.user.email,
+          badgeNumber: outcome.user.badge_number
+        },
+        csrfToken: outcome.sess.rawCsrfToken,
+        sessionToken: outcome.sess.rawSessionToken,
+        snapshotId: outcome.snap.snapshotId,
+        isNewUser: outcome.isNewUser,
+        authMethod: "GOOGLE"
+      });
+    })
+  );
+  app.post(
+    "/api/admin/smtp/verify",
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler(async (req, res) => {
+      const actor = req.vaultActor;
+      if (actor.role !== "ADMIN") {
+        throw createSecurityError("ADMIN_ROLE_REQUIRED", "Only ADMIN may run the SMTP connection check.", 403);
+      }
+      const result = await verifySmtpConnection();
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: "SMTP_CONNECTION_CHECK",
+        targetType: "SYSTEM",
+        targetId: "SMTP",
+        outcome: result.ok ? "ALLOW" : "DENY",
+        reasonCode: result.code,
+        payload: { latencyMs: result.latencyMs, missingFields: result.missingFields ?? [], invalidFields: result.invalidFields ?? [] }
+      });
+      res.status(result.ok ? 200 : 503).json(result);
+    })
+  );
   app.post(
     "/api/auth/login",
     asyncHandler(async (req, res) => {
@@ -4385,9 +4862,9 @@ function createNyayaVaultApp(db) {
         throw createSecurityError("INVALID_CREDENTIALS", "Invalid email or password.", 401);
       }
       const cleanSnap = sanitizeMandatorySnapshot(parsed.snapshotBase64, parsed.snapshotMimeType);
-      const challengeId = `otp_${crypto7.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      const otpSalt = crypto7.randomBytes(16).toString("hex");
-      const otpCode = String(crypto7.randomInt(1e5, 1e6));
+      const challengeId = `otp_${crypto8.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const otpSalt = crypto8.randomBytes(16).toString("hex");
+      const otpCode = String(crypto8.randomInt(1e5, 1e6));
       const otpHash = computeOtpHash(challengeId, otpSalt, otpCode);
       const now = nowUtcIso();
       const expiresAtUtc = new Date(Date.now() + 5 * 6e4).toISOString();
@@ -4412,7 +4889,7 @@ function createNyayaVaultApp(db) {
         });
         throw createSecurityError(
           "SMTP_NOT_CONFIGURED",
-          "Real email OTP server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Login is blocked until SMTP is configured.",
+          "Real email OTP server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Login is blocked until SMTP is configured.",
           503
         );
       }
@@ -4425,6 +4902,7 @@ function createNyayaVaultApp(db) {
           challengeId
         });
       } catch (err) {
+        const classified = classifySmtpError(err);
         appendAuditEvent(db, {
           tenantId: user.tenant_id,
           actorId: user.user_id,
@@ -4433,14 +4911,10 @@ function createNyayaVaultApp(db) {
           targetType: "USER",
           targetId: user.user_id,
           outcome: "DENY",
-          reasonCode: "SMTP_DELIVERY_FAILED",
-          payload: { email: user.email, challengeId, error: err instanceof Error ? err.message : "SMTP error" }
+          reasonCode: classified.code,
+          payload: { email: user.email, challengeId }
         });
-        throw createSecurityError(
-          "SMTP_DELIVERY_FAILED",
-          "Could not send OTP email via configured SMTP server. Check SMTP credentials and try again.",
-          502
-        );
+        throw createSecurityError(classified.code, classified.message, 502);
       }
       db.prepare(
         `INSERT INTO LOGIN_OTP_CHALLENGES (
@@ -4654,8 +5128,8 @@ function createNyayaVaultApp(db) {
         throw createSecurityError("OTP_RESEND_COOLDOWN", `Please wait ${waitSec}s before requesting another OTP.`, 429);
       }
       const user = db.prepare("SELECT name_en, role FROM USERS WHERE user_id = ?").get(ch.user_id);
-      const otpSalt = crypto7.randomBytes(16).toString("hex");
-      const otpCode = String(crypto7.randomInt(1e5, 1e6));
+      const otpSalt = crypto8.randomBytes(16).toString("hex");
+      const otpCode = String(crypto8.randomInt(1e5, 1e6));
       const otpHash = computeOtpHash(ch.challenge_id, otpSalt, otpCode);
       const now = nowUtcIso();
       const expiresAtUtc = new Date(Date.now() + 5 * 6e4).toISOString();
@@ -4667,13 +5141,18 @@ function createNyayaVaultApp(db) {
           503
         );
       }
-      await sendLoginOtpEmail({
-        to: ch.email,
-        code: otpCode,
-        officerName: user?.name_en ?? "Officer",
-        expiresMinutes: 5,
-        challengeId: ch.challenge_id
-      });
+      try {
+        await sendLoginOtpEmail({
+          to: ch.email,
+          code: otpCode,
+          officerName: user?.name_en ?? "Officer",
+          expiresMinutes: 5,
+          challengeId: ch.challenge_id
+        });
+      } catch (err) {
+        const classified = classifySmtpError(err);
+        throw createSecurityError(classified.code, classified.message, 502);
+      }
       db.prepare(
         "UPDATE LOGIN_OTP_CHALLENGES SET otp_hash = ?, otp_salt = ?, attempts = 0, last_sent_at_utc = ?, expires_at_utc = ? WHERE challenge_id = ?"
       ).run(otpHash, otpSalt, now, expiresAtUtc, ch.challenge_id);
@@ -4717,15 +5196,17 @@ function createNyayaVaultApp(db) {
       }
       const cleanSnap = sanitizeMandatorySnapshot(parsed.snapshotBase64, parsed.snapshotMimeType);
       if (!isSmtpConfigured()) {
+        const validation = validateSmtpEnv();
         throw createSecurityError(
           "SMTP_NOT_CONFIGURED",
-          "Real email OTP server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Account creation is blocked until SMTP is configured.",
-          503
+          "Real email OTP server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Account creation is blocked until SMTP is configured.",
+          503,
+          { missingFields: validation.missingFields, invalidFields: validation.invalidFields }
         );
       }
-      const challengeId = `reg_${crypto7.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      const otpSalt = crypto7.randomBytes(16).toString("hex");
-      const otpCode = String(crypto7.randomInt(1e5, 1e6));
+      const challengeId = `reg_${crypto8.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const otpSalt = crypto8.randomBytes(16).toString("hex");
+      const otpCode = String(crypto8.randomInt(1e5, 1e6));
       const otpHash = computeOtpHash(challengeId, otpSalt, otpCode);
       const passwordHash = hashPassword(parsed.password);
       const dept = (parsed.department?.trim() || "Investigation Unit").slice(0, 120);
@@ -4746,6 +5227,7 @@ function createNyayaVaultApp(db) {
           challengeId
         });
       } catch (err) {
+        const classified = classifySmtpError(err);
         appendAuditEvent(db, {
           tenantId: DEFAULT_TENANT_ID,
           actorId: "unknown",
@@ -4754,14 +5236,10 @@ function createNyayaVaultApp(db) {
           targetType: "USER",
           targetId: normalizedEmail,
           outcome: "DENY",
-          reasonCode: "SMTP_DELIVERY_FAILED",
-          payload: { email: normalizedEmail, error: err instanceof Error ? err.message : "SMTP error" }
+          reasonCode: classified.code,
+          payload: { email: normalizedEmail }
         });
-        throw createSecurityError(
-          "SMTP_DELIVERY_FAILED",
-          "Could not send verification OTP to this email address. Check the email and SMTP configuration.",
-          502
-        );
+        throw createSecurityError(classified.code, classified.message, 502);
       }
       db.prepare(
         `INSERT INTO PENDING_REGISTRATIONS (
@@ -4861,8 +5339,8 @@ function createNyayaVaultApp(db) {
           now,
           ch.challenge_id
         );
-        const userId = `usr_${crypto7.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-        const badge = `OFF-${crypto7.randomBytes(2).toString("hex").toUpperCase()}-${(/* @__PURE__ */ new Date()).getFullYear()}`;
+        const userId = `usr_${crypto8.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const badge = `OFF-${crypto8.randomBytes(2).toString("hex").toUpperCase()}-${(/* @__PURE__ */ new Date()).getFullYear()}`;
         db.prepare(
           `INSERT INTO USERS (user_id, tenant_id, email, name_en, name_hi, role, badge_number, department_en, department_hi, clearance_level, password_hash, status, created_at_utc)
            VALUES (?, ?, ?, ?, ?, 'IO', ?, ?, ?, 2, ?, 'ACTIVE', ?)`
@@ -4978,18 +5456,23 @@ function createNyayaVaultApp(db) {
       if (!isSmtpConfigured()) {
         throw createSecurityError("SMTP_NOT_CONFIGURED", "Real email OTP server is not configured.", 503);
       }
-      const otpSalt = crypto7.randomBytes(16).toString("hex");
-      const otpCode = String(crypto7.randomInt(1e5, 1e6));
+      const otpSalt = crypto8.randomBytes(16).toString("hex");
+      const otpCode = String(crypto8.randomInt(1e5, 1e6));
       const otpHash = computeOtpHash(ch.challenge_id, otpSalt, otpCode);
       const now = nowUtcIso();
       const expiresAtUtc = new Date(Date.now() + 5 * 6e4).toISOString();
-      await sendRegistrationOtpEmail({
-        to: ch.email,
-        code: otpCode,
-        officerName: ch.name,
-        expiresMinutes: 5,
-        challengeId: ch.challenge_id
-      });
+      try {
+        await sendRegistrationOtpEmail({
+          to: ch.email,
+          code: otpCode,
+          officerName: ch.name,
+          expiresMinutes: 5,
+          challengeId: ch.challenge_id
+        });
+      } catch (err) {
+        const classified = classifySmtpError(err);
+        throw createSecurityError(classified.code, classified.message, 502);
+      }
       db.prepare(
         "UPDATE PENDING_REGISTRATIONS SET otp_hash = ?, otp_salt = ?, attempts = 0, last_sent_at_utc = ?, expires_at_utc = ? WHERE challenge_id = ?"
       ).run(otpHash, otpSalt, now, expiresAtUtc, ch.challenge_id);
@@ -5012,22 +5495,27 @@ function createNyayaVaultApp(db) {
       if (!isSmtpConfigured()) {
         throw createSecurityError(
           "SMTP_NOT_CONFIGURED",
-          "Real email server (SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM) is not configured. Password reset email cannot be sent.",
+          "Real email server (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL, SMTP_FROM_NAME) is not configured. Password reset email cannot be sent.",
           503
         );
       }
       const user = db.prepare("SELECT user_id, tenant_id, role, name_en FROM USERS WHERE email = ? AND status = 'ACTIVE'").get(normalizedEmail);
       if (user) {
-        const rawToken = crypto7.randomBytes(24).toString("base64url");
+        const rawToken = crypto8.randomBytes(24).toString("base64url");
         const tokenHash = sha256Hex(rawToken);
         const now = nowUtcIso();
         const expires = new Date(Date.now() + 15 * 6e4).toISOString();
-        await sendPasswordResetEmail({
-          to: normalizedEmail,
-          token: rawToken,
-          officerName: user.name_en,
-          expiresMinutes: 15
-        });
+        try {
+          await sendPasswordResetEmail({
+            to: normalizedEmail,
+            token: rawToken,
+            officerName: user.name_en,
+            expiresMinutes: 15
+          });
+        } catch (err) {
+          const classified = classifySmtpError(err);
+          throw createSecurityError(classified.code, classified.message, 502);
+        }
         db.prepare(
           `INSERT INTO PASSWORD_RESET_TOKENS (token_hash, tenant_id, user_id, created_at_utc, expires_at_utc, used_at_utc)
            VALUES (?, ?, ?, ?, ?, NULL)`
@@ -5481,6 +5969,183 @@ function createNyayaVaultApp(db) {
       });
     })
   );
+  app.post(
+    "/api/cases",
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler((req, res) => {
+      const actor = req.vaultActor;
+      if (actor.role === "ADMIN" || actor.role === "AUDITOR") {
+        throw createSecurityError(
+          actor.role === "ADMIN" ? "ADMIN_CASE_CREATE_FORBIDDEN" : "AUDITOR_READ_ONLY",
+          `Role ${actor.role} cannot create investigation cases.`,
+          403
+        );
+      }
+      const parsed = z.object({
+        caseNumber: z.string().trim().min(3).max(40).optional(),
+        titleEn: z.string().trim().min(3).max(160),
+        titleHi: z.string().trim().min(1).max(160).optional(),
+        summaryEn: z.string().trim().max(500).optional(),
+        courtStation: z.string().trim().min(2).max(160).default("Cyber Crime Cell"),
+        statutes: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
+        classification: z.enum(["STANDARD", "CONFIDENTIAL", "RESTRICTED", "SECRET"]).default("CONFIDENTIAL")
+      }).parse(req.body);
+      const classLevelMap = {
+        STANDARD: 1,
+        CONFIDENTIAL: 2,
+        RESTRICTED: 3,
+        SECRET: 4
+      };
+      if (classLevelMap[parsed.classification] > actor.clearanceLevel) {
+        throw createSecurityError(
+          "CLEARANCE_EXCEEDED",
+          `Case classification ${parsed.classification} exceeds your clearance level (L${actor.clearanceLevel}).`,
+          403
+        );
+      }
+      const safeCaseNumber = parsed.caseNumber?.toUpperCase().replace(/[^A-Z0-9/-]/g, "-") || `FIR-${(/* @__PURE__ */ new Date()).getFullYear()}-NV-${crypto8.randomBytes(2).toString("hex").toUpperCase()}`;
+      enforceReplayGuard(req, "POST:/api/cases", {
+        caseNumber: safeCaseNumber,
+        titleEn: parsed.titleEn
+      });
+      const dup = db.prepare("SELECT case_id FROM CASES WHERE case_number = ?").get(safeCaseNumber);
+      if (dup) {
+        throw createSecurityError("CASE_NUMBER_EXISTS", `Case number ${safeCaseNumber} already exists.`, 409);
+      }
+      const rule = db.prepare("SELECT rule_id FROM RETENTION_RULES WHERE tenant_id = ? ORDER BY min_retention_days DESC LIMIT 1").get(actor.tenantId);
+      if (!rule) {
+        throw createSecurityError("RETENTION_RULE_MISSING", "No retention rule configured for tenant.", 500);
+      }
+      const caseId = `case-${crypto8.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+      const assignmentId = `asg-${crypto8.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      const now = nowUtcIso();
+      const expiresAt = new Date(Date.now() + 365 * 864e5).toISOString();
+      const titleHi = parsed.titleHi?.trim() || parsed.titleEn;
+      const summary = parsed.summaryEn?.trim() || "Investigation case file created by assigned officer.";
+      const statutes = parsed.statutes && parsed.statutes.length > 0 ? parsed.statutes : ["BNSS 2023 s.105", "BSA 2023 s.63(4)"];
+      const assignmentRole = actor.role === "IO" || actor.role === "PROSECUTOR" || actor.role === "FORENSIC" || actor.role === "SUPERVISOR" ? actor.role : "IO";
+      withImmediateTransaction(db, () => {
+        db.prepare(
+          `INSERT INTO CASES (
+            case_id, tenant_id, case_number, title_en, title_hi, summary_en, summary_hi,
+            court_station, statutes_json, classification, legal_hold, retention_rule_id, status, lead_io_id, created_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'OPEN', ?, ?)`
+        ).run(
+          caseId,
+          actor.tenantId,
+          safeCaseNumber,
+          parsed.titleEn,
+          titleHi,
+          summary,
+          summary,
+          parsed.courtStation,
+          JSON.stringify(statutes),
+          parsed.classification,
+          rule.rule_id,
+          actor.userId,
+          now
+        );
+        db.prepare(
+          `INSERT INTO CASE_ASSIGNMENTS (
+            assignment_id, tenant_id, user_id, case_id, assignment_role, granted_by, granted_at_utc, expires_at_utc, revoked_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+        ).run(assignmentId, actor.tenantId, actor.userId, caseId, assignmentRole, actor.userId, now, expiresAt);
+      });
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        caseId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: "CASE_CREATED",
+        targetType: "CASE",
+        targetId: caseId,
+        outcome: "ALLOW",
+        reasonCode: "CASE_OPENED_AND_LEAD_ASSIGNED",
+        payload: {
+          caseNumber: safeCaseNumber,
+          classification: parsed.classification,
+          assignmentId,
+          expiresAtUtc: expiresAt
+        }
+      });
+      res.status(201).json({
+        case: {
+          case_id: caseId,
+          case_number: safeCaseNumber,
+          title_en: parsed.titleEn,
+          title_hi: titleHi,
+          summary_en: summary,
+          summary_hi: summary,
+          court_station: parsed.courtStation,
+          statutes,
+          classification: parsed.classification,
+          legal_hold: 1,
+          status: "OPEN",
+          actorAssignmentActive: true,
+          actorAssignmentExpires: expiresAt
+        }
+      });
+    })
+  );
+  app.post(
+    "/api/cases/:id/assign",
+    requireAuth,
+    requireCsrfAndOrigin,
+    asyncHandler((req, res) => {
+      const actor = req.vaultActor;
+      if (actor.role !== "SUPERVISOR" && actor.role !== "ADMIN") {
+        throw createSecurityError(
+          "ASSIGNMENT_PRIVILEGE_REQUIRED",
+          "Only SUPERVISOR or ADMIN can assign officers to a case.",
+          403
+        );
+      }
+      const caseId = String(req.params.id);
+      const parsed = z.object({
+        userId: z.string().min(1),
+        daysValid: z.number().int().min(1).max(365).default(180)
+      }).parse(req.body);
+      const caseRow = db.prepare("SELECT case_id, case_number FROM CASES WHERE case_id = ? AND tenant_id = ?").get(caseId, actor.tenantId);
+      if (!caseRow) {
+        throw createSecurityError("CASE_NOT_FOUND", `Case ${caseId} not found.`, 404);
+      }
+      const targetUser = db.prepare("SELECT user_id, role, name_en FROM USERS WHERE user_id = ? AND tenant_id = ? AND status = 'ACTIVE'").get(parsed.userId, actor.tenantId);
+      if (!targetUser) {
+        throw createSecurityError("USER_NOT_FOUND", "Target active user not found.", 404);
+      }
+      if (targetUser.role === "ADMIN") {
+        throw createSecurityError("ADMIN_CASE_ASSIGN_FORBIDDEN", "ADMIN cannot be assigned operational case access.", 403);
+      }
+      const assignmentId = `asg-${crypto8.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      const now = nowUtcIso();
+      const expiresAt = new Date(Date.now() + parsed.daysValid * 864e5).toISOString();
+      db.prepare(
+        `INSERT INTO CASE_ASSIGNMENTS (
+          assignment_id, tenant_id, user_id, case_id, assignment_role, granted_by, granted_at_utc, expires_at_utc, revoked_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+      ).run(assignmentId, actor.tenantId, targetUser.user_id, caseId, targetUser.role, actor.userId, now, expiresAt);
+      appendAuditEvent(db, {
+        tenantId: actor.tenantId,
+        caseId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        action: "CASE_ASSIGNMENT_GRANTED",
+        targetType: "CASE_ASSIGNMENT",
+        targetId: assignmentId,
+        outcome: "ALLOW",
+        reasonCode: "SUPERVISOR_OR_ADMIN_ASSIGNED",
+        payload: { assignedUserId: targetUser.user_id, assignedRole: targetUser.role, expiresAtUtc: expiresAt }
+      });
+      res.status(201).json({
+        assignmentId,
+        caseId,
+        userId: targetUser.user_id,
+        role: targetUser.role,
+        expiresAtUtc: expiresAt
+      });
+    })
+  );
   app.get(
     "/api/cases/:id",
     requireAuth,
@@ -5654,7 +6319,7 @@ function createNyayaVaultApp(db) {
           const maxV = db.prepare("SELECT COALESCE(MAX(version_no), 0) as m FROM DOC_VERSIONS WHERE doc_id = ?").get(docId);
           nextVersionNo = maxV.m + 1;
         } else {
-          docId = `doc_${crypto7.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          docId = `doc_${crypto8.randomUUID().replace(/-/g, "").slice(0, 12)}`;
           db.prepare(
             `INSERT INTO DOCUMENTS (
               doc_id, tenant_id, case_id, title_en, title_hi, doc_type, mime_class,
@@ -5678,7 +6343,7 @@ function createNyayaVaultApp(db) {
             now
           );
         }
-        const versionId = `ver_${crypto7.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const versionId = `ver_${crypto8.randomUUID().replace(/-/g, "").slice(0, 12)}`;
         const envelope = encryptDocumentPayload(db, {
           tenantId: actor.tenantId,
           caseId: caseRow.case_id,
@@ -5934,7 +6599,7 @@ function createNyayaVaultApp(db) {
         sanitizedSha256: versionRow.sanitized_sha256
       });
       if (decision.isBreakGlass) {
-        const bgId = `bg_${crypto7.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const bgId = `bg_${crypto8.randomUUID().replace(/-/g, "").slice(0, 12)}`;
         db.prepare(
           `INSERT INTO ACCESS_REQUESTS (
             request_id, tenant_id, case_id, doc_id, version_id, requester_id,
@@ -6328,11 +6993,11 @@ async function bootstrap() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path2.resolve(process.cwd(), "dist");
+    const distDir = path3.resolve(process.cwd(), "dist");
     app.use(express2.static(distDir));
     app.get("*", (_req, res) => {
-      const indexFile = path2.join(distDir, "index.html");
-      if (fs2.existsSync(indexFile)) {
+      const indexFile = path3.join(distDir, "index.html");
+      if (fs3.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {
         res.status(404).send("Build output missing. Run npm run build.");

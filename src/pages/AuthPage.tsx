@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { ApiError, apiRequest, setAuthTokens, type SessionUser } from '../lib/api.ts';
+import { googleSignIn, googleSignOut } from '../lib/googleAuth.ts';
 import type { Dict, Lang } from '../lib/i18n.ts';
 import { cn } from '../lib/utils.ts';
 
@@ -65,8 +66,13 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
   const [fullName, setFullName] = useState('');
   const [department, setDepartment] = useState('');
 
-  // SMTP configuration status (safe boolean only, zero secrets)
+  // SMTP & Google Sign-In configuration status (safe booleans & field names only, zero secrets)
   const [smtpConfigured, setSmtpConfigured] = useState<boolean | null>(null);
+  const [googleAuthEnabled, setGoogleAuthEnabled] = useState<boolean>(true);
+  const [smtpMissingFields, setSmtpMissingFields] = useState<string[]>([]);
+  const [smtpInvalidFields, setSmtpInvalidFields] = useState<string[]>([]);
+  const [googleBusy, setGoogleBusy] = useState<boolean>(false);
+  const [showEmailAuth, setShowEmailAuth] = useState<boolean>(false);
 
   // OTP Challenge State (memory-only, NEVER auto-filled)
   const [loginChallenge, setLoginChallenge] = useState<OtpChallengeResponse | null>(null);
@@ -95,9 +101,18 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
 
   useEffect(() => {
     let active = true;
-    apiRequest<{ smtpConfigured: boolean }>('/api/auth/email-status')
+    apiRequest<{
+      smtpConfigured: boolean;
+      googleAuthEnabled?: boolean;
+      missingFields?: string[];
+      invalidFields?: string[];
+    }>('/api/auth/email-status')
       .then((res) => {
-        if (active) setSmtpConfigured(Boolean(res.smtpConfigured));
+        if (!active) return;
+        setSmtpConfigured(Boolean(res.smtpConfigured));
+        setGoogleAuthEnabled(res.googleAuthEnabled !== false);
+        setSmtpMissingFields(Array.isArray(res.missingFields) ? res.missingFields : []);
+        setSmtpInvalidFields(Array.isArray(res.invalidFields) ? res.invalidFields : []);
       })
       .catch(() => {
         if (active) setSmtpConfigured(false);
@@ -178,6 +193,7 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
       navigate('/register');
     }
     setBanner(null);
+    setShowEmailAuth(false);
   }, [view]);
 
   useEffect(() => {
@@ -321,6 +337,70 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
   const go = (path: string) => {
     setBanner(null);
     navigate(path);
+  };
+
+  // GOOGLE SIGN-IN — verifies real Google email server-side + enforces mandatory camera photo (no SMTP needed)
+  const handleGoogleAuth = async () => {
+    if (!snapshotBase64) {
+      setBanner({ kind: 'err', message: t.cameraRequiredNotice });
+      return;
+    }
+    setGoogleBusy(true);
+    setBanner(null);
+    try {
+      const g = await googleSignIn();
+      const res = await fetch('/api/auth/google', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${g.accessToken}`,
+        },
+        body: JSON.stringify({
+          idToken: g.idToken,
+          department: view === 'register' ? department.trim() || undefined : undefined,
+          snapshotBase64,
+          snapshotMimeType: 'image/jpeg',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<AuthSuccessResponse> & {
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok || !data.user || !data.csrfToken || !data.sessionToken) {
+        await googleSignOut();
+        throw new ApiError(
+          String(data.error ?? `Google sign-in failed (${res.status})`),
+          res.status,
+          String(data.code ?? 'GOOGLE_AUTH_FAILED'),
+        );
+      }
+      stopCamera();
+      setAuthTokens(data.sessionToken, data.csrfToken);
+      setPassword('');
+      clearPhoto();
+      onAuthenticated(data.user);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code ?? '') : '';
+      let msg: string;
+      if (code === 'auth/popup-closed-by-user') {
+        msg = 'Google sign-in window was closed before completing.';
+      } else if (code === 'auth/popup-blocked') {
+        msg = 'Popup was blocked by your browser. Allow pop-ups for this site and try again.';
+      } else if (code === 'auth/cancelled-popup-request') {
+        msg = 'Another Google sign-in window is already open. Please finish or close it.';
+      } else if (code === 'auth/unauthorized-domain') {
+        msg = 'This domain is not yet authorized in Firebase Auth settings.';
+      } else if (err instanceof ApiError) {
+        msg = `${err.code}: ${err.message}`;
+      } else {
+        msg = err instanceof Error ? err.message : String(err);
+      }
+      setBanner({ kind: 'err', message: msg });
+    } finally {
+      setGoogleBusy(false);
+    }
   };
 
   // LOGIN STEP 1 — sends real 6-digit OTP to registered email (fails closed if SMTP missing)
@@ -605,17 +685,28 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
 
       {/* Focused Single-Purpose Page */}
       <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-4 py-10">
-        {smtpConfigured === false && (
+        {smtpConfigured === false && (!googleAuthEnabled || showEmailAuth) && (
           <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
             <MailWarning className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
             <div>
-              <div className="font-semibold">Real Email OTP Server Not Configured</div>
+              <div className="font-semibold">Email OTP Server Not Configured</div>
               <p className="mt-0.5 text-[11px]">
-                Login, sign-up, and password reset are locked fail-closed so no fake or unverified email can enter.
-                Set <span className="font-mono">SMTP_HOST</span>, <span className="font-mono">SMTP_USER</span>,{' '}
-                <span className="font-mono">SMTP_PASS</span>, and <span className="font-mono">SMTP_FROM</span> in
-                environment secrets (e.g. Gmail App Password or Resend/Brevo SMTP) and restart the server.
+                Password/OTP email flows stay locked fail-closed until{' '}
+                <span className="font-mono">SMTP_HOST</span>, <span className="font-mono">SMTP_PORT</span>,{' '}
+                <span className="font-mono">SMTP_USER</span>, <span className="font-mono">SMTP_PASSWORD</span>,{' '}
+                <span className="font-mono">SMTP_FROM_EMAIL</span>, and <span className="font-mono">SMTP_FROM_NAME</span>{' '}
+                are set in Settings → Secrets.
               </p>
+              {smtpMissingFields.length > 0 && (
+                <p className="mt-1 font-mono text-[10px] text-amber-900 dark:text-amber-300">
+                  Missing: {smtpMissingFields.join(', ')}
+                </p>
+              )}
+              {smtpInvalidFields.length > 0 && (
+                <p className="mt-0.5 font-mono text-[10px] text-red-800 dark:text-red-300">
+                  Invalid: {smtpInvalidFields.join(', ')}
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -629,7 +720,9 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
                   {t.signIn}
                 </h1>
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                  Step 1 of 2 · Verified email, password &amp; mandatory camera photo
+                  {googleAuthEnabled && !showEmailAuth
+                    ? 'Verified Google account & mandatory live camera photo'
+                    : 'Step 1 of 2 · Verified email, password & mandatory camera photo'}
                 </p>
               </>
             )}
@@ -652,7 +745,9 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
                   {t.registerAccount}
                 </h1>
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                  Step 1 of 2 · Account is created ONLY after verifying your real email OTP
+                  {googleAuthEnabled && !showEmailAuth
+                    ? 'Your verified email comes directly from Google — no SMTP needed'
+                    : 'Step 1 of 2 · Account is created ONLY after verifying your real email OTP'}
                 </p>
               </>
             )}
@@ -675,7 +770,9 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
                   {t.forgotPassword}
                 </h1>
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                  Receive a single-use 15-minute reset token in your real email inbox
+                  {smtpConfigured === false && googleAuthEnabled && !showEmailAuth
+                    ? 'Google accounts sign in without a separate password'
+                    : 'Receive a single-use 15-minute reset token in your real email inbox'}
                 </p>
               </>
             )}
@@ -706,8 +803,67 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
             </div>
           )}
 
-          {/* VIEW: /login (Step 1) */}
-          {view === 'login' && (
+          {/* VIEW: /login (Google Sign-In primary; Email & OTP optional) */}
+          {view === 'login' && googleAuthEnabled && !showEmailAuth && (
+            <div className="space-y-4">
+              <MandatoryCameraPanel
+                streaming={cameraStreaming}
+                starting={cameraStarting}
+                videoReady={videoReady}
+                error={cameraError}
+                snapshotDataUrl={snapshotDataUrl}
+                videoRef={videoRef}
+                canvasRef={canvasRef}
+                fileInputRef={fileInputRef}
+                t={t}
+                onStart={() => void startCamera()}
+                onStop={stopCamera}
+                onCapture={capturePhoto}
+                onClear={clearPhoto}
+                onSelectFile={handlePhotoFile}
+              />
+
+              <GoogleSignInButton
+                label="Sign in with Google"
+                busy={googleBusy}
+                disabled={busy || googleBusy || !snapshotBase64}
+                onClick={() => void handleGoogleAuth()}
+              />
+
+              {!snapshotBase64 && (
+                <p className="text-center text-[11px] text-amber-800 dark:text-amber-300">
+                  {t.cameraRequiredNotice}
+                </p>
+              )}
+
+              <div className="flex flex-col gap-2.5 border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">New officer?</span>
+                  <button
+                    type="button"
+                    onClick={() => go('/register')}
+                    className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  >
+                    {t.registerAccount} →
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBanner(null);
+                    setShowEmailAuth(true);
+                  }}
+                  className="text-center text-[11px] text-slate-500 hover:text-slate-800 hover:underline dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  {smtpConfigured === false
+                    ? 'Use email & OTP instead (requires SMTP setup)'
+                    : 'Use email & OTP instead'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view === 'login' && (!googleAuthEnabled || showEmailAuth) && (
             <form onSubmit={handleLoginStep1} className="space-y-4">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{t.emailLabel}</span>
@@ -763,11 +919,11 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
 
               <button
                 type="submit"
-                disabled={busy || !snapshotBase64}
+                disabled={busy || googleBusy || !snapshotBase64 || smtpConfigured === false}
                 className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 {busy && <RefreshCw className="h-4 w-4 animate-spin" />}
-                <span>Send Email OTP</span>
+                <span>{smtpConfigured === false ? 'Configure SMTP Secrets to Enable OTP' : 'Send Email OTP'}</span>
               </button>
 
               {!snapshotBase64 && (
@@ -777,7 +933,21 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
               )}
 
               <div className="flex items-center justify-between border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
-                <span className="text-slate-500 dark:text-slate-400">New officer?</span>
+                {googleAuthEnabled ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBanner(null);
+                      setShowEmailAuth(false);
+                    }}
+                    className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Use Google Sign-In</span>
+                  </button>
+                ) : (
+                  <span className="text-slate-500 dark:text-slate-400">New officer?</span>
+                )}
                 <button
                   type="button"
                   onClick={() => go('/register')}
@@ -845,8 +1015,80 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
             </form>
           )}
 
-          {/* VIEW: /register (Step 1) */}
-          {view === 'register' && (
+          {/* VIEW: /register (Google Sign-Up primary; Email & OTP optional) */}
+          {view === 'register' && googleAuthEnabled && !showEmailAuth && (
+            <div className="space-y-4">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.departmentLabel} <span className="font-normal text-slate-400">(optional)</span>
+                </span>
+                <input
+                  type="text"
+                  value={department}
+                  onChange={(e) => setDepartment(e.target.value)}
+                  placeholder="Cyber Crime Cell"
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <MandatoryCameraPanel
+                streaming={cameraStreaming}
+                starting={cameraStarting}
+                videoReady={videoReady}
+                error={cameraError}
+                snapshotDataUrl={snapshotDataUrl}
+                videoRef={videoRef}
+                canvasRef={canvasRef}
+                fileInputRef={fileInputRef}
+                t={t}
+                onStart={() => void startCamera()}
+                onStop={stopCamera}
+                onCapture={capturePhoto}
+                onClear={clearPhoto}
+                onSelectFile={handlePhotoFile}
+              />
+
+              <GoogleSignInButton
+                label="Sign up with Google"
+                busy={googleBusy}
+                disabled={busy || googleBusy || !snapshotBase64}
+                onClick={() => void handleGoogleAuth()}
+              />
+
+              {!snapshotBase64 && (
+                <p className="text-center text-[11px] text-amber-800 dark:text-amber-300">
+                  {t.cameraRequiredNotice}
+                </p>
+              )}
+
+              <div className="flex flex-col gap-2.5 border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => go('/login')}
+                    className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Back to {t.signIn}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBanner(null);
+                    setShowEmailAuth(true);
+                  }}
+                  className="text-center text-[11px] text-slate-500 hover:text-slate-800 hover:underline dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  {smtpConfigured === false
+                    ? 'Create account with email & OTP instead (requires SMTP setup)'
+                    : 'Create account with email & OTP instead'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view === 'register' && (!googleAuthEnabled || showEmailAuth) && (
             <form onSubmit={handleRegisterStep1} className="space-y-4">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{t.fullNameLabel}</span>
@@ -920,22 +1162,42 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
 
               <button
                 type="submit"
-                disabled={busy || !snapshotBase64}
+                disabled={busy || googleBusy || !snapshotBase64 || smtpConfigured === false}
                 className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 {busy && <RefreshCw className="h-4 w-4 animate-spin" />}
-                <span>Send Verification OTP</span>
+                <span>{smtpConfigured === false ? 'Configure SMTP Secrets to Enable Sign-Up' : 'Send Verification OTP'}</span>
               </button>
 
+              {!snapshotBase64 && (
+                <p className="text-center text-[11px] text-amber-800 dark:text-amber-300">
+                  {t.cameraRequiredNotice}
+                </p>
+              )}
+
               <div className="flex items-center justify-between border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => go('/login')}
-                  className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>Back to {t.signIn}</span>
-                </button>
+                {googleAuthEnabled ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBanner(null);
+                      setShowEmailAuth(false);
+                    }}
+                    className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Use Google Sign-Up</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => go('/login')}
+                    className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Back to {t.signIn}</span>
+                  </button>
+                )}
               </div>
             </form>
           )}
@@ -997,7 +1259,37 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
           )}
 
           {/* VIEW: /forgot-password */}
-          {view === 'forgot' && (
+          {view === 'forgot' && smtpConfigured === false && googleAuthEnabled && !showEmailAuth && (
+            <div className="space-y-4">
+              <div className="rounded-md border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-[#0E131D] dark:text-slate-300">
+                If you sign in with <span className="font-semibold">Google</span>, you don&apos;t need a separate password or email reset here. Return to Sign In, capture your live camera photo, and continue with Google.
+              </div>
+
+              <button
+                type="button"
+                onClick={() => go('/login')}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span>Go to Sign in with Google</span>
+              </button>
+
+              <div className="border-t border-slate-200 pt-3 text-center dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBanner(null);
+                    setShowEmailAuth(true);
+                  }}
+                  className="text-[11px] text-slate-500 hover:text-slate-800 hover:underline dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  Reset password via email OTP instead (requires SMTP)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view === 'forgot' && (smtpConfigured !== false || !googleAuthEnabled || showEmailAuth) && (
             <form onSubmit={handleForgot} className="space-y-4">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{t.emailLabel}</span>
@@ -1013,11 +1305,11 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
 
               <button
                 type="submit"
-                disabled={busy}
-                className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+                disabled={busy || smtpConfigured === false}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 {busy ? <RefreshCw className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-                <span>Email 15-Min Reset Token</span>
+                <span>{smtpConfigured === false ? 'Configure SMTP Secrets First' : 'Email 15-Min Reset Token'}</span>
               </button>
 
               <div className="flex items-center justify-between border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
@@ -1093,6 +1385,46 @@ export function AuthPage({ pathname, navigate, lang, setLang, dark, setDark, t, 
         </div>
       </main>
     </div>
+  );
+}
+
+function GoogleSignInButton({
+  label,
+  busy,
+  disabled,
+  onClick,
+}: {
+  label: string;
+  busy: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 shadow-xs transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-[#131314] dark:text-[#E3E3E3] dark:hover:bg-[#1E2023]"
+    >
+      {busy ? (
+        <RefreshCw className="h-4 w-4 animate-spin" />
+      ) : (
+        <svg
+          version="1.1"
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox="0 0 48 48"
+          className="h-4 w-4 shrink-0"
+          aria-hidden="true"
+        >
+          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+          <path fill="none" d="M0 0h48v48H0z" />
+        </svg>
+      )}
+      <span>{label}</span>
+    </button>
   );
 }
 
